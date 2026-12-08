@@ -2,6 +2,7 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 from pathlib import Path
 
 import redis
@@ -51,12 +52,116 @@ SERVICE_MAP = {
     },
 }
 
+# Worker files each service runs from CONFIG_DIR / "workers".
+SERVICE_WORKER_FILES = {
+    "pat-smart-dropler.service": ("dropler.py",),
+    "pat-smart-radar.service": ("radar.py",),
+    "pat-smart-stream.service": ("stream.sh", "stream_supervisor.py"),
+}
+
+PIPX_VENV_NAME = "pat-smart"
+
 
 def _load_config():
     try:
         return Settings()  # type: ignore
     except ValidationError:
         return None
+
+
+def _read_env_file() -> dict[str, str]:
+    """KEY=value pairs of ENV_FILE (comments and blank lines skipped, last one wins)."""
+    values: dict[str, str] = {}
+
+    if not ENV_FILE.exists():
+        return values
+
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        values[key.strip()] = value.strip().strip("\"'")
+
+    return values
+
+
+def _pipx_reported_venvs() -> Path | None:
+    """The venvs directory pipx itself uses (honours PIPX_HOME and the pipx version)."""
+    pipx = shutil.which("pipx")
+
+    if pipx is None:
+        return None
+
+    try:
+        result = subprocess.run(
+            [pipx, "environment", "--value", "PIPX_LOCAL_VENVS"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    value = result.stdout.strip()
+
+    if result.returncode != 0 or not value:
+        return None
+
+    return Path(value).expanduser()
+
+
+def _pipx_venv_candidates() -> list[Path]:
+    """Where the pat-smart pipx venv can be, most authoritative first."""
+    candidates = []
+
+    reported = _pipx_reported_venvs()
+    if reported is not None:
+        candidates.append(reported / PIPX_VENV_NAME)
+
+    pipx_home = os.environ.get("PIPX_HOME")
+    if pipx_home:
+        candidates.append(Path(pipx_home).expanduser() / "venvs" / PIPX_VENV_NAME)
+
+    # Newer pipx keeps venvs under ~/.local/share/pipx; older pipx (Debian 12)
+    # under ~/.local/pipx.
+    candidates.append(
+        Path.home() / ".local" / "share" / "pipx" / "venvs" / PIPX_VENV_NAME
+    )
+    candidates.append(Path.home() / ".local" / "pipx" / "venvs" / PIPX_VENV_NAME)
+
+    unique = []
+    for candidate in candidates:
+        if candidate not in unique:
+            unique.append(candidate)
+
+    return unique
+
+
+def _find_venv_python() -> tuple[Path | None, list[Path]]:
+    """(python3 of the pat-smart pipx venv or None, every path that was checked)."""
+    checked = [venv / "bin" / "python3" for venv in _pipx_venv_candidates()]
+
+    for python_path in checked:
+        if python_path.exists():
+            return python_path, checked
+
+    return None, checked
+
+
+def _stream_sh_python(workers_dir: Path) -> Path | None:
+    """The interpreter path written in the installed stream.sh (VENV_PY=...)."""
+    try:
+        content = (workers_dir / "stream.sh").read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    for line in content.splitlines():
+        if line.startswith("VENV_PY="):
+            return Path(line.split("=", 1)[1].strip().strip("\"'"))
+
+    return None
 
 
 @click.group(
@@ -180,17 +285,18 @@ def init():
     console.print("\n🔌 Modbus Configuration")
 
     modbus_usbport = click.prompt(
-        "Modbus USB Port",
+        "Modbus USB Port (dropler; auto-detected when this one is absent)",
         default="/dev/ttyUSB0",
     )
 
     modbus_host = click.prompt(
-        "Modbus Host",
-        default="localhost",
-    )
+        "Radar controller host (Modbus TCP; empty = the radar worker's default)",
+        default="",
+        show_default=False,
+    ).strip()
 
     modbus_port = click.prompt(
-        "Modbus Port",
+        "Modbus Port (the radar worker always uses TCP 502)",
         default=502,
         type=int,
     )
@@ -240,6 +346,20 @@ def init():
     #
     # SAVE
     #
+    # The radar worker reads HOST, not MODBUS_HOST. An empty HOST= would blank
+    # its address, so the key is left out when no host was given.
+    if modbus_host:
+        modbus_host_lines = (
+            "# The radar worker reads HOST; MODBUS_HOST keeps the same value.\n"
+            f"HOST={modbus_host}\n"
+            f"MODBUS_HOST={modbus_host}\n"
+        )
+    else:
+        modbus_host_lines = (
+            "# The radar worker reads HOST. Not set: it uses its built-in default\n"
+            "# address. Add HOST=<radar controller address> to change it.\n"
+        )
+
     env_content = f"""# MQTT
 MQTT_HOST={mqtt_host}
 MQTT_PORT={mqtt_port}
@@ -260,8 +380,7 @@ HEARTBEAT_INTERVAL={heartbeat_interval}
 LOG_DIR={log_dir}
 
 # MODBUS
-MODBUS_HOST={modbus_host}
-MODBUS_PORT={modbus_port}
+{modbus_host_lines}MODBUS_PORT={modbus_port}
 MODBUS_USBPORT={modbus_usbport}
 
 # REDIS
@@ -328,28 +447,69 @@ def install():
         CONFIG_DIR / "workers"
     )
 
-   
-    python_path = (
-        Path.home()
-        / ".local"
-        / "share"
-        / "pipx"
-        / "venvs"
-        / "pat-smart"
-        / "bin"
-        / "python3"
-    )
+    #
+    # Interpreter of the pat-smart pipx venv (its location depends on the pipx version)
+    #
+    python_path, checked_paths = _find_venv_python()
 
-    if not python_path.exists():
+    if python_path is None:
         console.print(
-            f"❌ Python executable not found: {python_path}"
+            "❌ Python executable of the pat-smart pipx venv not found. Checked:"
         )
+
+        for path in checked_paths:
+            console.print(f"   {path}")
 
         console.print(
             "ℹ️ Ensure pat-smart is installed using pipx."
         )
 
         raise SystemExit(1)
+
+    console.print(f"🐍 Python: {python_path}")
+
+    #
+    # Worker files the selected services run
+    #
+    missing_workers = sorted(
+        {
+            name
+            for service in desired_services
+            for name in SERVICE_WORKER_FILES[service]
+            if not (workers_dir / name).exists()
+        }
+    )
+
+    if missing_workers:
+        console.print(
+            f"❌ Worker files missing in {workers_dir}: "
+            + ", ".join(missing_workers)
+        )
+
+        console.print(
+            "ℹ️ scripts/install.sh copies them; or copy "
+            "src/pat_smart/modules/workers/* there by hand."
+        )
+
+        raise SystemExit(1)
+
+    #
+    # stream.sh runs its own fixed interpreter path, not the one found above
+    #
+    if "pat-smart-stream.service" in desired_services:
+        stream_python = _stream_sh_python(workers_dir)
+
+        if stream_python is not None and not stream_python.exists():
+            console.print(
+                f"⚠️ stream.sh runs {stream_python}, which does not exist here."
+            )
+            console.print(
+                "   It falls back to the system python3; without paho-mqtt there "
+                "the stream runs but reports no MQTT status."
+            )
+            console.print(
+                "   See 'Building a board' in the README."
+            )
 
     #
     # Service definitions
@@ -380,7 +540,9 @@ def install():
     #
     # Install selected services
     #
-    for service in desired_services:
+    staging_dir = Path(tempfile.mkdtemp(prefix="pat-smart-units-"))
+
+    for service in sorted(desired_services):
 
         service_data = service_definitions[service]
 
@@ -402,7 +564,7 @@ WantedBy=multi-user.target
 """
 
         temp_service = (
-            Path("/tmp") / service
+            staging_dir / service
         )
 
         temp_service.write_text(
@@ -426,6 +588,8 @@ WantedBy=multi-user.target
         console.print(
             f"✅ Installed {service}"
         )
+
+    shutil.rmtree(staging_dir, ignore_errors=True)
 
     #
     # Reload systemd
@@ -893,6 +1057,38 @@ def doctor():
             f"Missing {modbus_port}",
         )
         error_count += 1
+
+    #
+    # RADAR HOST (the radar worker reads HOST, not MODBUS_HOST); a warning only
+    #
+    if "pat-smart-radar.service" in SERVICE_MAP.get(mode, set()):
+        env_values = _read_env_file()
+        radar_host = env_values.get("HOST", "")
+        modbus_host = env_values.get("MODBUS_HOST", "")
+
+        if radar_host and modbus_host and modbus_host != radar_host:
+            table.add_row(
+                "Radar host",
+                "⚠️ WARN",
+                f"HOST={radar_host} is used; MODBUS_HOST={modbus_host} "
+                "is not read by the radar worker",
+            )
+        elif radar_host:
+            table.add_row(
+                "Radar host",
+                "✅ OK",
+                f"HOST={radar_host}",
+            )
+        else:
+            message = "HOST not set: the radar worker uses its built-in default"
+            if modbus_host:
+                message += f"; MODBUS_HOST={modbus_host} is not read by it"
+            message += " (set HOST=<radar controller address>)"
+            table.add_row(
+                "Radar host",
+                "⚠️ WARN",
+                message,
+            )
 
     #
     # SERVICES
